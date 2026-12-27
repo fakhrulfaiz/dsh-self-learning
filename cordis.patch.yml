@@ -1,0 +1,15 @@
+# An agent that learns from its chats.
+- insert:
+    # Which model learns; you can pick it in Settings.
+    - id: auxiliary-model-self-learning
+      name: '@deepseek-ai/dsh-auxiliary-model/slot'
+    - id: self-learning
+      name: 'dsh-self-learning'
+      config:
+        enabled: true
+        memoryDir: !!js (process.env.DSH_HOME || (process.env.HOME || process.env.USERPROFILE) + '/.dsh') + '/self-learning'
+        # What waits for your yes: 'skills' (notes are saved at once), true (notes too) or false (nothing).
+        review: skills
+    # The server side of the Learning page. It does nothing where there is no web page.
+    - id: self-learning-web
+      name: 'dsh-self-learning/web'

@@ -1,0 +1,9 @@
+# Changelog
+
+## Unreleased
+
+- 2026-12-28: First version as its own package (before: part of Agentry's API). Built and tried on DeepSeek Harness 0.4.0-rc.1.
+- 2026-12-28: A Learning page in the web: approve, undo, read, restore, lock and archive.
+- 2026-12-28: Each lesson can keep a short quote from the chat it came from. A rejected or removed lesson is not proposed again.
+- 2026-12-28: New `review: skills`, the default: notes are saved at once, skills wait.
+- 2026-12-28: Fixed: `review: true` did not start in a plain profile; the review could read an old body of a skill; past-chat search uses the harness's own search.
