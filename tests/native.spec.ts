@@ -82,7 +82,7 @@ function session(turn: number): unknown {
       {
         role: 'assistant',
         content: [{ type: 'text', text: `Done ${turn}` }],
-        source: { kind: 'model', provider: 'test', model: 'test/model' },
+        source: { kind: 'model', provider: 'test', model: 'model' },
       },
     ],
   }

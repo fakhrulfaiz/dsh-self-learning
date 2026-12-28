@@ -215,6 +215,12 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** What the provider said, without keys: a run that fails must be possible to explain later. */
+function failureText(reason: object): string {
+  const message = (reason as { failure?: { message?: unknown } }).failure?.message
+  return typeof message === 'string' && message !== '' ? `: ${redactSecrets(message).slice(0, 300)}` : ''
+}
+
 /** The transcript message, with the JSON-only instruction replaced by tool instructions. */
 function reviewAgentMessages(input: TurnCompleteInput, limits: ResolvedConfig['limits']) {
   const [first] = buildReviewMessages(input, limits)
@@ -282,7 +288,7 @@ async function collect(chunks: AsyncIterable<unknown>, types: Record<string, num
       if (record.replayState !== undefined) replayState = record.replayState
       const reason = record.reason
       if (reason !== null && typeof reason === 'object' && (reason as { kind?: unknown }).kind === 'error') {
-        throw new Error('self-learning: the reviewer model reported an error')
+        throw new Error(`self-learning: the reviewer model reported an error${failureText(reason)}`)
       }
     }
   }

@@ -189,6 +189,19 @@ describe('self-learning native session hook', () => {
     expect(onTurnComplete.mock.calls[0]?.[0].model).toBe('deepseek-official/deepseek-flash')
   })
 
+  it('keeps the provider of a model whose own name has a slash (OpenRouter names models `deepseek/…`)', async () => {
+    const h = harness()
+    boot(h)
+    const onTurnComplete = vi.fn<(input: TurnCompleteInput) => Promise<void>>(async () => {})
+    h.service().onTurnComplete = onTurnComplete
+    const routed = { role: 'assistant', content: [{ type: 'text', text: 'done' }], source: { kind: 'model', provider: 'openrouter', model: 'deepseek/deepseek-flash' } }
+    const messages = [userMessage('hello'), routed]
+    h.emit(session('sess_1', {}, messages), logEvent('turn/start', { turn: 1 }, 1))
+    h.emit(session('sess_1', {}, messages), logEvent('turn/end', { turn: 1, reason: { kind: 'completed' } }, 2))
+    await vi.waitFor(() => expect(onTurnComplete).toHaveBeenCalledTimes(1))
+    expect(onTurnComplete.mock.calls[0]?.[0].model).toBe('openrouter/deepseek/deepseek-flash')
+  })
+
   it('shows assistant tool calls (name and clipped arguments) to the reviewer', async () => {
     const h = harness()
     boot(h)

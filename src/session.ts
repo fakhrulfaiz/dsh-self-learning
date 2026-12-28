@@ -295,7 +295,8 @@ export function registerTurnHook(
       if (text !== '') finalText = text
       if (typeof source?.model === 'string' && source.model !== '') {
         // The reviewer call needs the provider as well: a bare model name has no adapter to run on.
-        model = !source.model.includes('/') && typeof source.provider === 'string' && source.provider !== '' ? `${source.provider}/${source.model}` : source.model
+        // A model's own name can have a slash too (OpenRouter's `deepseek/…`), so the provider always goes first.
+        model = typeof source.provider === 'string' && source.provider !== '' ? `${source.provider}/${source.model}` : source.model
       }
     }
 

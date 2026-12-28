@@ -250,6 +250,16 @@ describe('self-learning review agent tool loop', () => {
 })
 
 describe('self-learning review agent wire shape (found by the live Phase 3 run)', () => {
+  it('calls the provider before the first slash, and says why the model failed without its key', async () => {
+    const { llm, calls } = scriptedLlm([[{ type: 'finish', reason: { kind: 'error', failure: { message: '401 wrong key sk-abc123456789', code: 'AUTH' } } }]])
+    const warnings: string[] = []
+    const result = await reviewAgent(llm, turn({ model: 'openrouter/deepseek/deepseek-flash' }), config(), reader(), { warn: message => void warnings.push(String(message)) })
+    expect(result).toBeUndefined()
+    expect(calls[0]).toMatchObject({ provider: 'openrouter', model: 'deepseek/deepseek-flash' })
+    expect(warnings[0]).toContain('401 wrong key')
+    expect(warnings[0]).not.toContain('sk-abc123456789')
+  })
+
   it('sends content blocks, answers each call with a toolCallId and replays the provider state', async () => {
     const replayState = { response: { kind: 'deepseek-messages' }, blocks: [{ type: 'reasoning', signature: 's' }, { type: 'tool-call' }] }
     const { llm, calls } = scriptedLlm([
