@@ -1,14 +1,14 @@
 /**
  * Hermes-shaped storage backend for a plain DSH profile.
  *
- * Notes are one paragraph per `USER.md` / `MEMORY.md` entry with a small JSON
- * sidecar for stable ids and pending approvals. Skills are written directly to
+ * The notes are `USER.md` and `MEMORY.md`, one block per note, which a person may edit by hand.
+ * `notes.json` keeps beside them what a file cannot: ids, dates, proof and what waits. Skills are written directly to
  * DSH's own skills directory so the harness discovers them on the next session;
  * versions and flags live beside each skill. Nothing here knows about a
  * host.
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { parse, stringify } from 'yaml'
@@ -48,6 +48,8 @@ export interface FileBackendOptions {
   skillsDir: string
   /** What stays pending for a yes: `true` notes and skills, `'skills'` skills only. */
   review?: boolean | 'skills' | undefined
+  /** The total size of the active notes of each kind, in characters. */
+  limits?: Readonly<Record<NoteKind, number>> | undefined
 }
 
 /** A lesson the owner rejected or removed. It is not proposed or saved again. */
@@ -70,6 +72,13 @@ export interface FileLearningBackend extends LearningBackend {
   allow(principal: LearningPrincipal, name: string): Promise<void>
   removeNote(principal: LearningPrincipal, id: string): Promise<boolean>
   restoreNote(principal: LearningPrincipal, id: string): Promise<boolean>
+  /**
+   * The owner writes a note: without `id` a new one at the end of the `kind` file, with `id` new text for an active
+   * note. False when no active note has that id; throws with the reason when the text is refused.
+   */
+  writeNote(principal: LearningPrincipal, note: { id?: string | undefined; kind?: NoteKind | undefined; content: string }): Promise<boolean>
+  /** Where the two files are, and how much each may hold. */
+  noteFiles(principal: LearningPrincipal): Record<NoteKind, { path: string; limit: number }>
   /** The owner takes a skill out of use, or brings it back. */
   retireSkill(principal: LearningPrincipal, name: string, isRetired: boolean): Promise<boolean>
   /** Where each learned skill came from. */
@@ -93,13 +102,19 @@ function asKind(value: unknown): NoteKind | undefined {
   return value === 'user' || value === 'work' ? value : undefined
 }
 
-function usageText(used: number, kind: NoteKind): string {
-  return `${used.toLocaleString('en-US')}/${HERMES_NOTE_LIMITS[kind].toLocaleString('en-US')}`
+/** A note as one line: what the agent writes, what the chat reads and what the limits count. */
+export function paragraph(content: string): string {
+  return content.replace(/\s*\n\s*/gu, ' ').trim()
 }
 
-/** One concise paragraph per note; internal newlines do not split the frozen block. */
-function paragraph(content: string): string {
-  return content.replace(/\s*\n\s*/gu, ' ').trim()
+/** A note as the file keeps it: its own line breaks, but no blank line, which would split it. */
+function noteText(content: string): string {
+  return content.replace(/\r\n?/gu, '\n').replace(/[^\S\n]+$/gmu, '').replace(/\n{2,}/gu, '\n').trim()
+}
+
+/** The notes of a `USER.md` or `MEMORY.md`: blocks with a blank line between them. */
+export function splitNotes(text: string): string[] {
+  return text.replace(/\r\n?/gu, '\n').split(/\n\s*\n/u).map(noteText).filter(block => block !== '')
 }
 
 async function exists(file: string): Promise<boolean> {
@@ -264,30 +279,73 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
     join(dirname(pendingFile(principal, name)), '.meta.json')
   const versionsDir = (name: string): string => join(activeDir(name), '.versions')
 
-  async function readNotes(principal: LearningPrincipal): Promise<LearningNoteRecord[]> {
-    const raw = await readJson<{ notes?: unknown }>(notesJson(principal), {})
-    if (!Array.isArray(raw.notes)) return []
-    return raw.notes.filter((row): row is LearningNoteRecord => row !== null && typeof row === 'object'
-      && typeof (row as LearningNoteRecord).id === 'string'
-      && asKind((row as LearningNoteRecord).kind) !== undefined)
-  }
+  const limits = options.limits ?? HERMES_NOTE_LIMITS
+  const usageText = (used: number, kind: NoteKind): string => `${used.toLocaleString('en-US')}/${limits[kind].toLocaleString('en-US')}`
 
-  async function writeNotes(principal: LearningPrincipal, notes: LearningNoteRecord[]): Promise<void> {
-    await writeAtomic(notesJson(principal), `${JSON.stringify({ notes })}\n`)
-    for (const kind of ['user', 'work'] as const) {
-      const text = notes
-        .filter(note => note.kind === kind && note.status === STATUS_ACTIVE)
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-        .map(note => paragraph(note.content))
-        .filter(content => content !== '')
-      await writeAtomic(notesFile(principal, kind), text.length === 0 ? '' : `${text.join('\n\n')}\n`)
+  /** An id for a block written by hand: the same at every read, because a read writes nothing. */
+  function blockId(kind: NoteKind, block: string, taken: ReadonlySet<string>): string {
+    for (let again = 0; ; again += 1) {
+      const id = `note_${createHash('sha256').update(`${kind}\n${paragraph(block)}${again === 0 ? '' : `\n${again}`}`).digest('hex').slice(0, 32)}`
+      if (!taken.has(id)) return id
     }
   }
 
-  async function used(notes: readonly LearningNoteRecord[], kind: NoteKind, except: readonly string[] = []): Promise<number> {
+  /**
+   * The files are the truth about the active notes: USER.md's blocks, then MEMORY.md's, then what waits.
+   * A block keeps the id, dates and proof of the record with the same words. Caller holds the notes lock.
+   */
+  async function readNotes(principal: LearningPrincipal): Promise<LearningNoteRecord[]> {
+    const raw = await readJson<{ notes?: unknown }>(notesJson(principal), {})
+    const records = (Array.isArray(raw.notes) ? raw.notes : []).filter((row): row is LearningNoteRecord => row !== null && typeof row === 'object'
+      && typeof (row as LearningNoteRecord).id === 'string'
+      && typeof (row as LearningNoteRecord).content === 'string'
+      && asKind((row as LearningNoteRecord).kind) !== undefined)
+    const waiting = records.filter(row => row.status !== STATUS_ACTIVE)
+    const unmatched = records.filter(row => row.status === STATUS_ACTIVE)
+    const blocks: { kind: NoteKind; content: string; at: string; record: LearningNoteRecord | undefined }[] = []
+    for (const kind of ['user', 'work'] as const) {
+      const file = notesFile(principal, kind)
+      const contents = splitNotes(await readText(file))
+      if (contents.length === 0) continue
+      const at = (await stat(file)).mtime.toISOString()
+      for (const content of contents) {
+        const found = unmatched.findIndex(row => row.kind === kind && paragraph(row.content) === paragraph(content))
+        blocks.push({ kind, content, at, record: found < 0 ? undefined : unmatched.splice(found, 1)[0] })
+      }
+    }
+    const taken = new Set([...waiting, ...blocks.flatMap(block => block.record ?? [])].map(row => row.id))
+    const active = blocks.map(({ kind, content, at, record }): LearningNoteRecord => {
+      if (record !== undefined) return { ...record, content }
+      const id = blockId(kind, content, taken)
+      taken.add(id)
+      return { id, kind, content, status: STATUS_ACTIVE, createdAt: at, updatedAt: at }
+    })
+    return [...active, ...waiting]
+  }
+
+  const lockNotes = <T>(principal: LearningPrincipal, work: () => Promise<T>): Promise<T> => withLock(`notes:${principalKey(principal)}`, work)
+  const lockedNotes = (principal: LearningPrincipal): Promise<LearningNoteRecord[]> => lockNotes(principal, () => readNotes(principal))
+
+  /** The files first: a crash before `notes.json` costs a note its proof, never the note. */
+  async function writeNotes(principal: LearningPrincipal, notes: LearningNoteRecord[]): Promise<void> {
+    for (const kind of ['user', 'work'] as const) {
+      const text = notes
+        .filter(note => note.kind === kind && note.status === STATUS_ACTIVE)
+        .map(note => noteText(note.content))
+        .filter(content => content !== '')
+      await writeAtomic(notesFile(principal, kind), text.length === 0 ? '' : `${text.join('\n\n')}\n`)
+    }
+    await writeAtomic(notesJson(principal), `${JSON.stringify({ notes })}\n`)
+  }
+
+  function used(notes: readonly LearningNoteRecord[], kind: NoteKind, except: readonly string[] = []): number {
     const active = notes.filter(note => note.kind === kind && note.status === STATUS_ACTIVE && !except.includes(note.id))
     return active.reduce((total, note) => total + paragraph(note.content).length, 0)
   }
+
+  /** A hand edit can make a file too long; making its notes shorter is the way back. */
+  const isShorter = (row: LearningNoteRecord | undefined, text: string): boolean =>
+    row !== undefined && paragraph(text).length < paragraph(row.content).length
 
   const refusedFile = (principal: LearningPrincipal): string =>
     join(principalRoot(options.store.root, principal), 'refused.json')
@@ -448,7 +506,7 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
     },
 
     async removeNote(principal, id) {
-      return withLock(`notes:${principalKey(principal)}`, async () => {
+      return lockNotes(principal, async () => {
         const notes = await readNotes(principal)
         const row = notes.find(note => note.id === id)
         if (row === undefined) return false
@@ -459,7 +517,7 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
     },
 
     async restoreNote(principal, id) {
-      return withLock(`notes:${principalKey(principal)}`, async () => {
+      return lockNotes(principal, async () => {
         const row = (await refused(principal)).find(lesson => lesson.note?.id === id)?.note
         if (row === undefined) return false
         const notes = await readNotes(principal)
@@ -467,6 +525,43 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
         await changeRefused(principal, lessons => lessons.filter(lesson => lesson.note?.id !== id))
         return true
       })
+    },
+
+    async writeNote(principal, { id, kind: asked, content }) {
+      const text = noteText(content)
+      if (text === '') throw new Error('self-learning: write the note first')
+      if (holdsSecret(text)) throw new Error(`self-learning: ${SECRET_REFUSED}`)
+      return lockNotes(principal, async () => {
+        const notes = await readNotes(principal)
+        const row = id === undefined ? undefined : notes.find(note => note.id === id && note.status === STATUS_ACTIVE)
+        if (id !== undefined && row === undefined) return false
+        const kind = row?.kind ?? asKind(asked)
+        if (kind === undefined) throw new Error('self-learning: kind must be "user" or "work"')
+        const total = used(notes, kind, row === undefined ? [] : [row.id]) + paragraph(text).length
+        if (total > limits[kind] && !isShorter(row, text)) {
+          throw new Error(`self-learning: ${kind === 'user' ? 'USER.md' : 'MEMORY.md'} would hold ${usageText(total, kind)} characters: make it shorter or remove a note`)
+        }
+        const at = new Date().toISOString()
+        if (row === undefined) {
+          notes.push({ id: `note_${randomUUID().replaceAll('-', '')}`, kind, content: text, status: STATUS_ACTIVE, createdAt: at, updatedAt: at })
+        } else {
+          // The quote proved the old words, not these.
+          row.content = text
+          row.updatedAt = at
+          row.from = undefined
+        }
+        await writeNotes(principal, notes)
+        const wanted = normalizeLesson(text)
+        await changeRefused(principal, lessons => lessons.filter(lesson => lesson.kind !== 'note' || lesson.text !== wanted))
+        return true
+      })
+    },
+
+    noteFiles(principal) {
+      return {
+        user: { path: resolve(notesFile(principal, 'user')), limit: limits.user },
+        work: { path: resolve(notesFile(principal, 'work')), limit: limits.work },
+      }
     },
 
     async retireSkill(principal, name, isRetired) {
@@ -499,7 +594,7 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
       const skills = (await Promise.all([...dirs].map(name => view(principal, name))))
         .filter((row): row is LearningSkillView => row !== undefined)
         .map(({ name, description, status, usedCount }) => ({ name, description, status, usedCount }))
-      const notes = (await readNotes(principal)).map(note => ({
+      const notes = (await lockedNotes(principal)).map(note => ({
         id: note.id, kind: note.kind, content: note.content, status: note.status,
       }))
       void agent
@@ -577,14 +672,14 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
       if (kind === undefined) return { id: '', status: 'active', ok: false, message: 'kind must be "user" or "work"' }
       const content = paragraph(note.content)
       if (action !== 'remove' && content === '') return { id: '', status: 'active', ok: false, message: 'content must not be empty' }
-      if (content.length > HERMES_NOTE_LIMITS[kind]) {
-        return { id: '', status: 'active', ok: false, message: `a ${kind} note may be at most ${usageText(HERMES_NOTE_LIMITS[kind], kind)} characters` }
+      if (content.length > limits[kind]) {
+        return { id: '', status: 'active', ok: false, message: `a ${kind} note may be at most ${usageText(limits[kind], kind)} characters` }
       }
       const direct = !holdsNotes && target.autoApprove !== false
       if (action !== 'remove' && await isRefused(principal, 'note', content)) return { id: '', status: 'active', ok: false, message: REFUSED_BEFORE }
       const from = proofOf(note.provenance)
       const proof = from === undefined ? {} : { from }
-      return withLock(`notes:${principalKey(principal)}`, async () => {
+      return lockNotes(principal, async () => {
         const notes = await readNotes(principal)
         const at = new Date().toISOString()
         if (action === 'remove') {
@@ -605,6 +700,12 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
           const row = notes.find(item => item.id === id)
           if (row === undefined) return { id, status: 'active', ok: false, message: 'replace needs the id of an existing note' }
           if (direct) {
+            if (row.status === STATUS_ACTIVE) {
+              const total = used(notes, row.kind, [row.id])
+              if (total + content.length > limits[row.kind] && !isShorter(row, content)) {
+                return { id, status: 'active', ok: false, message: `The ${row.kind} notes are full (${usageText(total, row.kind)} without this one): make it shorter or remove a note` }
+              }
+            }
             row.content = content
             row.updatedAt = at
             row.from = from
@@ -614,8 +715,8 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
             return writeNotes(principal, notes).then(() => ({ id: held.id, status: 'pending_review' as const, ok: true, message: 'Replacement proposed for the owner.' }))
           }
         } else if (direct) {
-          const total = await used(notes, kind)
-          if (total + content.length > HERMES_NOTE_LIMITS[kind]) {
+          const total = used(notes, kind)
+          if (total + content.length > limits[kind]) {
             return { id: '', status: 'active', ok: false, message: `The ${kind} notes are full (${usageText(total, kind)}): replace or remove first` }
           }
           notes.push({ id: `note_${randomUUID().replaceAll('-', '')}`, kind, content, status: STATUS_ACTIVE, createdAt: at, updatedAt: at, ...proof })
@@ -695,7 +796,7 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
     },
 
     async listNotes(principal) {
-      return readNotes(principal)
+      return lockedNotes(principal)
     },
 
     async recordUsage(principal, entry) {
@@ -774,7 +875,7 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
     },
 
     async memorySnapshot(principal) {
-      const notes = await readNotes(principal)
+      const notes = await lockedNotes(principal)
       return {
         version: 0,
         user: notes.filter(note => note.kind === 'user' && note.status === STATUS_ACTIVE).map(note => paragraph(note.content)).join('\n'),
@@ -785,7 +886,7 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
     async approvePending(principal, id) {
       if (id.startsWith('note:')) {
         const noteId = id.slice('note:'.length)
-        return withLock(`notes:${principalKey(principal)}`, async () => {
+        return lockNotes(principal, async () => {
           const notes = await readNotes(principal)
           const row = notes.find(note => note.id === noteId)
           if (row === undefined) return false
@@ -797,6 +898,9 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
           const replaced = row.replaces === undefined ? [] : [row.replaces]
           row.status = STATUS_ACTIVE
           row.updatedAt = new Date().toISOString()
+          // A replacement takes the place of what it replaces.
+          const place = notes.findIndex(note => replaced.includes(note.id) && note.kind === row.kind)
+          if (place >= 0) notes.splice(place, 0, ...notes.splice(notes.indexOf(row), 1))
           await writeNotes(principal, notes.filter(note => !replaced.includes(note.id)))
           return true
         })
@@ -829,7 +933,7 @@ export function createFileLearningBackend(options: FileBackendOptions): FileLear
     async rejectPending(principal, id) {
       if (id.startsWith('note:')) {
         const noteId = id.slice('note:'.length)
-        return withLock(`notes:${principalKey(principal)}`, async () => {
+        return lockNotes(principal, async () => {
           const notes = await readNotes(principal)
           const row = notes.find(note => note.id === noteId)
           if (row === undefined) return false

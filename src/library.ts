@@ -2,7 +2,8 @@
  * What the Learning page shows and does, over this package's own storage. Every input comes from
  * a browser: ids and names are checked before they reach a file path.
  */
-import type { FileLearningBackend } from './backend.ts'
+import { paragraph, type FileLearningBackend } from './backend.ts'
+import { MAX_MEMORY_CHARS } from './config.ts'
 import type { LearningNoteRecord, LearningPrincipal, Proof, SkillVersionView } from './contract.ts'
 
 export interface WaitingItem {
@@ -36,6 +37,8 @@ export interface LibraryState {
   review: boolean | 'skills'
   waiting: WaitingItem[]
   notes: LearningNoteRecord[]
+  /** USER.md and MEMORY.md: where each is, and how much of it the active notes fill. */
+  files: Record<'user' | 'work', { path: string; used: number; limit: number }>
   skills: LibrarySkill[]
 }
 
@@ -56,6 +59,8 @@ export class LibraryError extends Error {
 
 const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/u
 const NOTE_ID = /^note_[0-9a-f]{32}$/u
+/** Room for the line breaks of the longest note a limit can allow. */
+const MAX_CONTENT = 2 * MAX_MEMORY_CHARS
 
 function skillName(value: unknown): string {
   if (typeof value !== 'string' || value.length > 64 || !NAME.test(value)) throw new LibraryError(400, 'not a skill name')
@@ -64,6 +69,11 @@ function skillName(value: unknown): string {
 
 function noteId(value: unknown): string {
   if (typeof value !== 'string' || !NOTE_ID.test(value)) throw new LibraryError(400, 'not a note id')
+  return value
+}
+
+function noteContent(value: unknown): string {
+  if (typeof value !== 'string' || value.length > MAX_CONTENT) throw new LibraryError(400, 'not a note')
   return value
 }
 
@@ -125,10 +135,16 @@ export function createLibrary(
         }
         if (note.status === 'pending_removal') waiting.push({ id: `note:${note.id}`, type: 'note-removal', text: note.content, kind: note.kind, from: note.from })
       }
+      const active = notes.filter(note => note.status === 'active')
+      const file = (kind: 'user' | 'work', at: { path: string; limit: number }) => ({
+        ...at, used: active.filter(note => note.kind === kind).reduce((total, note) => total + paragraph(note.content).length, 0),
+      })
+      const where = backend.noteFiles(principal)
       return {
         ...config,
+        files: { user: file('user', where.user), work: file('work', where.work) },
         waiting,
-        notes: notes.filter(note => note.status === 'active'),
+        notes: active,
         skills: skills.sort((a, b) => Number(a.isArchived) - Number(b.isArchived) || a.name.localeCompare(b.name)),
       }
     },
@@ -136,7 +152,7 @@ export function createLibrary(
     async act(request) {
       requireActive()
       if (request === null || typeof request !== 'object') throw new LibraryError(400, 'not a request')
-      const { action, id, name, version, isLocked } = request as Record<string, unknown>
+      const { action, id, name, version, isLocked, kind, content } = request as Record<string, unknown>
       let done: boolean
       try {
         if (action === 'approve' || action === 'reject') {
@@ -153,6 +169,11 @@ export function createLibrary(
           done = await backend.removeNote(principal, noteId(id))
         } else if (action === 'undo-note') {
           done = await backend.restoreNote(principal, noteId(id))
+        } else if (action === 'add-note') {
+          if (kind !== 'user' && kind !== 'work') throw new LibraryError(400, 'kind must be "user" or "work"')
+          done = await backend.writeNote(principal, { kind, content: noteContent(content) })
+        } else if (action === 'edit-note') {
+          done = await backend.writeNote(principal, { id: noteId(id), content: noteContent(content) })
         } else if (action === 'restore') {
           if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) throw new LibraryError(400, 'not a version')
           done = await backend.rollback(principal, target, skillName(name), version) !== undefined

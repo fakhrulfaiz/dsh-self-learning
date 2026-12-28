@@ -10,7 +10,8 @@ export const name = 'self-learning-web'
 export const STATE_PATH = '/api/self-learning/state'
 export const ACTION_PATH = '/api/self-learning/action'
 
-const MAX_BODY = 4096
+/** A note may be 8,000 characters, escaped. */
+const MAX_BODY = 40_000
 
 interface FetchRoute {
   path: string

@@ -680,7 +680,10 @@ export function apply(ctx: Context, config: RawConfig = {}): () => void {
   const sink = store === undefined || apiMode() ? undefined : createSkillSink(ctx, store)
   const fileBackend = store === undefined
     ? undefined
-    : createFileLearningBackend({ store, skillsDir: resolved.skillsDir, review: resolved.review })
+    : createFileLearningBackend({
+      store, skillsDir: resolved.skillsDir, review: resolved.review,
+      limits: { user: resolved.limits.maxUserChars, work: resolved.limits.maxCharsPerMemory },
+    })
   const backendFor = (): LearningBackend | undefined =>
     hostedBackend(ctx) ?? (apiMode() ? undefined : fileBackend)
   const hostedStore = (): LearningStore | undefined => {
