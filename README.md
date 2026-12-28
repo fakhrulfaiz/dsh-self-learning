@@ -113,17 +113,10 @@ All of it is plain files on your computer. A skill that the review does not use 
 
 ## How it works
 
-```mermaid
-flowchart LR
-  Chat[Your chat] -->|turn ends| Review[Review<br/>small tool set, no shell]
-  Review -->|note| Notes[(Notes)]
-  Review -->|skill| Wait[Waits for you]
-  Wait -->|approve| Skills[(Skills)]
-  Wait -->|reject| No[(Refused list)]
-  No -.->|do not propose again| Review
-  Notes --> Next[Next chat]
-  Skills --> Next
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.png">
+  <img alt="When a turn ends, a review with a small tool set looks at the chat. Notes are kept at once, a skill waits for you: approve it, or reject it so that it is not proposed again. The next chat uses both." src="docs/images/how-it-works.png">
+</picture>
 
 The review cannot run commands or edit your files. It can only read what was learned, search past chats and propose.
 

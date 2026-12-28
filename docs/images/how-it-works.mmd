@@ -1,0 +1,9 @@
+flowchart LR
+  Chat[Your chat] -->|turn ends| Review[Review<br/>small tool set, no shell]
+  Review -->|note| Notes[(Notes)]
+  Review -->|skill| Wait[Waits for you]
+  Wait -->|approve| Skills[(Skills)]
+  Wait -->|reject| No[(Refused list)]
+  No -.->|do not propose again| Review
+  Notes --> Next[Next chat]
+  Skills --> Next
